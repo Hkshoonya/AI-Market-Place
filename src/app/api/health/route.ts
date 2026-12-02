@@ -6,7 +6,7 @@
  * Public (no auth): returns { status: "healthy"|"degraded", version, timestamp }
  * Authed (Bearer CRON_SECRET): returns full detail including database, cron, uptime, pipeline summary
  *
- * Returns 503 ONLY when the database is unreachable.
+ * Returns 503 when the public catalog cannot be read.
  * Degraded pipeline or cron returns 200 with status: "degraded".
  */
 
@@ -20,6 +20,7 @@ import {
   resolveEffectiveHealthRow,
 } from "@/lib/pipeline-health-compute";
 import { createAdminClient } from "@/lib/supabase/admin";
+import { createPublicClient } from "@/lib/supabase/public-server";
 import {
   isCronSchedulerConfigured,
   resolveCronRunnerMode,
@@ -28,6 +29,7 @@ import { checkCrawlerSurfaceHealth } from "@/lib/crawl-health";
 import { getStripePaymentsHealth } from "@/lib/payments/stripe-health";
 
 export const dynamic = "force-dynamic";
+const READINESS_TIMEOUT_MS = 5_000;
 
 const CronHealthSummarySchema = z.object({
   runCount: z.number().int().nonnegative(),
@@ -157,38 +159,19 @@ function resolveReleaseMetadata() {
   };
 }
 
-async function pingDb(
-  version: string,
-  timestamp: string
-): Promise<
-  { supabase: ReturnType<typeof createAdminClient>; latencyMs: number } | NextResponse
-> {
+async function pingCatalog(signal: AbortSignal): Promise<number> {
   const dbStart = performance.now();
-
-  try {
-    const supabase = createAdminClient();
-    const { error: pingError } = await supabase
-      .from("data_sources")
-      .select("slug")
-      .limit(1);
-
-    const latencyMs = Math.round(performance.now() - dbStart);
-
-    if (pingError) {
-      throw new Error(`DB ping failed: ${pingError.message}`);
-    }
-
-    return { supabase, latencyMs };
-  } catch (dbErr) {
-    const errorMsg = dbErr instanceof Error ? dbErr.message : String(dbErr);
-    const body = HealthUnhealthySchema.parse({
-      status: "unhealthy",
-      version,
-      timestamp,
-      error: errorMsg,
-    });
-    return NextResponse.json(body, { status: 503 });
+  // Probe the same anonymous database path visitors rely on, without sorting or counting.
+  const { data, error } = await createPublicClient()
+    .from("models")
+    .select("id")
+    .eq("status", "active")
+    .limit(1)
+    .abortSignal(signal);
+  if (error || data?.length !== 1) {
+    throw new Error("Public catalog not ready");
   }
+  return Math.round(performance.now() - dbStart);
 }
 
 export async function GET(request: NextRequest) {
@@ -202,28 +185,41 @@ export async function GET(request: NextRequest) {
     cronSecret && authHeader === `Bearer ${cronSecret}`
   );
 
-  const dbResult = await pingDb(version, timestamp);
-  if (dbResult instanceof NextResponse) {
-    return dbResult;
+  const signal = AbortSignal.any([request.signal, AbortSignal.timeout(READINESS_TIMEOUT_MS)]);
+  let dbLatencyMs: number;
+  try {
+    dbLatencyMs = await pingCatalog(signal);
+  } catch {
+    return NextResponse.json(HealthUnhealthySchema.parse({
+      status: "unhealthy", version, timestamp, error: "Model catalog is temporarily unavailable",
+    }), { status: 503, headers: { "Cache-Control": "no-store", "Retry-After": "30" } });
   }
 
-  const { supabase, latencyMs: dbLatencyMs } = dbResult;
-
   try {
+    const supabase = createAdminClient();
     const [dataSourcesResult, pipelineHealthResult] = await Promise.all([
       supabase
         .from("data_sources")
         .select(
-          "slug, is_enabled, last_success_at, last_sync_at, last_sync_records, last_error_message, sync_interval_hours"
+          "slug, last_success_at, last_sync_at, sync_interval_hours"
         )
         .eq("is_enabled", true)
-        .is("quarantined_at", null),
+        .is("quarantined_at", null)
+        .abortSignal(signal),
       supabase
         .from("pipeline_health")
         .select(
           "source_slug, consecutive_failures, last_success_at, expected_interval_hours"
-        ),
+        )
+        .abortSignal(signal),
     ]);
+
+    if (dataSourcesResult.error || pipelineHealthResult.error) {
+      if (isAuthenticated) throw new Error("Unable to read pipeline health");
+      return NextResponse.json(HealthPublicSchema.parse({
+        status: "degraded", version, timestamp, release,
+      }));
+    }
 
     const dataSources = dataSourcesResult.data ?? [];
     const healthRows = pipelineHealthResult.data ?? [];

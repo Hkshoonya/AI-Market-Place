@@ -1,8 +1,13 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { computePublicRankingHealth } from "./public-ranking-health";
 
 describe("computePublicRankingHealth", () => {
+  beforeEach(() => {
+    vi.spyOn(Date, "now").mockReturnValue(Date.parse("2026-11-06T17:00:00Z"));
+  });
+  afterEach(() => vi.restoreAllMocks());
+
   it("flags lifecycle-warning rows that still survive in the public ranking pool", () => {
     const health = computePublicRankingHealth([
       {

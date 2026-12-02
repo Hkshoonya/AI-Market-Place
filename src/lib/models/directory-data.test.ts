@@ -8,6 +8,7 @@ const state = vi.hoisted(() => ({
   registrations: [] as { keys: string[]; options: { revalidate: number } }[],
   errorFrom: -1,
   rpcData: undefined as unknown,
+  signals: [] as AbortSignal[],
   active: 0,
   peak: 0,
 }));
@@ -27,7 +28,8 @@ vi.mock("next/cache", () => ({
 
 vi.mock("@/lib/supabase/public-server", () => ({
   createPublicClient: () => ({
-    rpc: async (name: string, args: { p_offset: number }) => {
+    rpc: (name: string, args: { p_offset: number }) => ({ abortSignal: async (signal: AbortSignal) => {
+      state.signals.push(signal);
       const from = args.p_offset;
       state.calls.push({ table: "rpc", operations: [["rpc", name, args]], from, to: from + 499 });
       state.peak = Math.max(state.peak, ++state.active);
@@ -40,13 +42,14 @@ vi.mock("@/lib/supabase/public-server", () => ({
           : state.rpcData,
         error: null,
       };
-    },
+    } }),
     from: (table: string) => {
       const operations: unknown[][] = [];
       const chain: Record<string, unknown> = {};
       for (const name of ["select", "eq", "in", "lt", "gte", "or", "order"]) {
         chain[name] = (...args: unknown[]) => { operations.push([name, ...args]); return chain; };
       }
+      chain.abortSignal = (signal: AbortSignal) => { state.signals.push(signal); return chain; };
       chain.range = async (from: number, to: number) => {
         state.calls.push({ table, operations, from, to });
         state.peak = Math.max(state.peak, ++state.active);
@@ -67,6 +70,7 @@ import {
   directoryFilterKey,
   getDirectoryCandidates,
   getDirectoryDeployments,
+  getDirectoryPageDeployments,
 } from "./directory-data";
 
 function candidate(id: number) {
@@ -86,6 +90,7 @@ beforeEach(() => {
   state.cached.clear();
   state.errorFrom = -1;
   state.rpcData = undefined;
+  state.signals = [];
   state.active = 0;
   state.peak = 0;
 });
@@ -97,6 +102,7 @@ describe("directory data", () => {
     expect(result.count).toBe(1201);
     expect(state.calls.map(({ from, to }) => [from, to])).toEqual([[0, 499], [500, 999], [1000, 1499]]);
     expect(state.peak).toBeLessThanOrEqual(2);
+    expect(state.signals).toHaveLength(3);
     for (const call of state.calls) {
       expect(call.operations).toEqual([["rpc", "get_ranked_model_directory_page", { p_offset: call.from }]]);
     }
@@ -179,5 +185,25 @@ describe("directory data", () => {
     }
     await getDirectoryDeployments();
     expect(state.calls).toHaveLength(6);
+  });
+
+  it("queries only the specified visible models with the request deadline", async () => {
+    state.deployments = [{ model_id: "model-1", status: "available" }];
+    const signal = new AbortController().signal;
+    expect(await getDirectoryPageDeployments(["model-1", "model-2"], signal)).toEqual(state.deployments);
+    expect(state.calls).toHaveLength(1);
+    expect(state.calls[0].operations).toContainEqual(["in", "model_id", ["model-1", "model-2"]]);
+    expect(state.calls[0].operations).toContainEqual(["eq", "status", "available"]);
+    expect(state.signals).toEqual([signal]);
+  });
+
+  it("does not query deployments for an empty page, oversized filter, or expired deadline", async () => {
+    const signal = new AbortController().signal;
+    expect(await getDirectoryPageDeployments([], signal)).toEqual([]);
+    await expect(getDirectoryPageDeployments(Array(21).fill("model-1"), signal)).rejects
+      .toThrow("Deployment lookup exceeds the directory page size");
+    await expect(getDirectoryPageDeployments(["model-1"], AbortSignal.abort())).rejects
+      .toMatchObject({ name: "AbortError" });
+    expect(state.calls).toHaveLength(0);
   });
 });
