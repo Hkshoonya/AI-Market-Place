@@ -875,6 +875,40 @@ describe("GET /api/health", () => {
   // 3. DB failure -> 503 with unhealthy status
   // -------------------------------------------------------------------------
   describe("database failure handling", () => {
+    it("requires the scheduler secret for the lightweight dispatch preflight", async () => {
+      vi.stubEnv("CRON_SECRET", "test-secret");
+      const response = await GET(new Request("http://localhost/api/health?scope=dispatch") as never);
+      expect(response.status).toBe(401);
+      expect(mockCreatePublicClient).not.toHaveBeenCalled();
+      expect(mockCreateAdminClient).not.toHaveBeenCalled();
+    });
+
+    it("checks catalog readiness for dispatch without running diagnostic queries", async () => {
+      vi.stubEnv("CRON_SECRET", "test-secret");
+      vi.stubEnv("CRON_RUNNER_MODE", "external");
+      const request = new Request("http://localhost/api/health?scope=dispatch", {
+        headers: { authorization: "Bearer test-secret" },
+      });
+      const response = await GET(request as never);
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({ status: "healthy", cron: { mode: "external" } });
+      expect(response.headers.get("cache-control")).toBe("no-store");
+      expect(mockCreatePublicClient).toHaveBeenCalledOnce();
+      expect(mockCreateAdminClient).not.toHaveBeenCalled();
+      expect(mockCheckCrawlerSurfaceHealth).not.toHaveBeenCalled();
+    });
+
+    it("refuses dispatch readiness when the catalog read fails", async () => {
+      vi.stubEnv("CRON_SECRET", "test-secret");
+      vi.stubEnv("CRON_RUNNER_MODE", "external");
+      mockCatalogRead({ data: null, error: { message: "private diagnostic" } });
+      const response = await GET(new Request("http://localhost/api/health?scope=dispatch", {
+        headers: { authorization: "Bearer test-secret" },
+      }) as never);
+      expect(response.status).toBe(503);
+      expect(mockCreateAdminClient).not.toHaveBeenCalled();
+    });
+
     it("checks one active public model and suppresses upstream errors in the 503 response", async () => {
       const { from, query } = mockCatalogRead({ data: null, error: { message: "private diagnostic" } });
 

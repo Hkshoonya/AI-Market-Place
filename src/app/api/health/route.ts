@@ -5,6 +5,7 @@
  *
  * Public (no auth): returns { status: "healthy"|"degraded", version, timestamp }
  * Authed (Bearer CRON_SECRET): returns full detail including database, cron, uptime, pipeline summary
+ * Authed ?scope=dispatch: readiness and scheduler mode without diagnostic fan-out.
  *
  * Returns 503 when the public catalog cannot be read.
  * Degraded pipeline or cron returns 200 with status: "degraded".
@@ -184,6 +185,12 @@ export async function GET(request: NextRequest) {
   const isAuthenticated = Boolean(
     cronSecret && authHeader === `Bearer ${cronSecret}`
   );
+  const dispatchProbe = new URL(request.url).searchParams.get("scope") === "dispatch";
+  if (dispatchProbe && !isAuthenticated) {
+    return NextResponse.json({ error: "Unauthorized" }, {
+      status: 401, headers: { "Cache-Control": "no-store" },
+    });
+  }
 
   const signal = AbortSignal.any([request.signal, AbortSignal.timeout(READINESS_TIMEOUT_MS)]);
   let dbLatencyMs: number;
@@ -193,6 +200,14 @@ export async function GET(request: NextRequest) {
     return NextResponse.json(HealthUnhealthySchema.parse({
       status: "unhealthy", version, timestamp, error: "Model catalog is temporarily unavailable",
     }), { status: 503, headers: { "Cache-Control": "no-store", "Retry-After": "30" } });
+  }
+
+  if (dispatchProbe) {
+    return NextResponse.json({
+      status: "healthy",
+      release,
+      cron: { mode: resolveCronRunnerMode() },
+    }, { headers: { "Cache-Control": "no-store" } });
   }
 
   try {
