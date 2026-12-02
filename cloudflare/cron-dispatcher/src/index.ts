@@ -32,6 +32,11 @@ interface HealthSnapshot {
   };
 }
 
+const HEALTH_REQUEST_TIMEOUT_MS = 8_000;
+const HEALTH_RETRY_DELAY_MS = 15_000;
+
+class TransientHealthError extends Error {}
+
 function normalizeBaseUrl(url: string) {
   return url.replace(/\/+$/, "");
 }
@@ -44,6 +49,8 @@ async function dispatchJob(job: CronJobDefinition, at: Date, env: Env) {
   const dispatchUrl = buildTargetUrl(env, "/api/cron/dispatch");
   const response = await fetch(dispatchUrl, {
     method: "POST",
+    redirect: "manual",
+    signal: AbortSignal.timeout(10_000),
     headers: {
       Authorization: `Bearer ${env.CRON_SECRET}`,
       "Content-Type": "application/json",
@@ -58,11 +65,9 @@ async function dispatchJob(job: CronJobDefinition, at: Date, env: Env) {
     }),
   });
 
-  if (!response.ok) {
-    const body = await response.text();
-    throw new Error(
-      `${job.name} -> HTTP ${response.status} from ${dispatchUrl}: ${body.slice(0, 300)}`
-    );
+  if (response.status !== 202) {
+    await response.body?.cancel();
+    throw new Error(`${job.name} was not accepted (HTTP ${response.status})`);
   }
 
   return {
@@ -112,25 +117,54 @@ async function dispatchJobs(jobs: CronJobDefinition[], at: Date, env: Env) {
   return summary;
 }
 
-async function fetchTargetHealth(env: Env): Promise<HealthSnapshot | null> {
-  const response = await fetch(buildTargetUrl(env, "/api/health"), {
-    method: "GET",
-    headers: {
-      Authorization: `Bearer ${env.CRON_SECRET}`,
-      "User-Agent": "aimarketcap-cron-dispatcher/1.0",
-    },
-  });
-
-  if (!response.ok) {
-    throw new Error(`Health check failed with HTTP ${response.status}`);
+async function readTargetHealth(env: Env): Promise<HealthSnapshot | null> {
+  const signal = AbortSignal.timeout(HEALTH_REQUEST_TIMEOUT_MS);
+  let response: Response;
+  try {
+    response = await fetch(buildTargetUrl(env, "/api/health?scope=dispatch"), {
+      method: "GET",
+      redirect: "manual",
+      cache: "no-store",
+      signal,
+      headers: {
+        Authorization: `Bearer ${env.CRON_SECRET}`,
+        "User-Agent": "aimarketcap-cron-dispatcher/1.0",
+      },
+    });
+  } catch {
+    throw new TransientHealthError("Cron preflight request failed");
   }
 
-  const body = (await response.json()) as HealthSnapshot;
-  return body;
+  if (!response.ok) {
+    const message = `Cron preflight failed with HTTP ${response.status}`;
+    await response.body?.cancel();
+    if (response.status >= 500) throw new TransientHealthError(message);
+    throw new Error(message);
+  }
+
+  try {
+    return await response.json() as HealthSnapshot | null;
+  } catch (error) {
+    if (signal.aborted) throw new TransientHealthError("Cron preflight body timed out");
+    throw error;
+  }
 }
 
 async function dispatchDueJobs(at: Date, env: Env) {
-  const health = await fetchTargetHealth(env);
+  const jobs = dueJobsForTime(at);
+  if (jobs.length === 0) return;
+
+  let health: HealthSnapshot | null;
+  try {
+    health = await readTargetHealth(env);
+  } catch (error) {
+    if (!(error instanceof TransientHealthError)) throw error;
+    // Retry only the read-only preflight. A dispatch could be accepted even
+    // if its response is lost, so never automatically retry the POST.
+    console.warn("Retrying transient cron preflight failure", { scheduledTime: at.toISOString() });
+    await new Promise((resolve) => setTimeout(resolve, HEALTH_RETRY_DELAY_MS));
+    health = await readTargetHealth(env);
+  }
   if (health?.cron?.mode !== "external") {
     const summary = {
       scheduledTime: at.toISOString(),
@@ -147,20 +181,9 @@ async function dispatchDueJobs(at: Date, env: Env) {
     return summary;
   }
 
-  const jobs = dueJobsForTime(at);
-  if (jobs.length === 0) {
-    const summary = {
-      scheduledTime: at.toISOString(),
-      attempted: 0,
-      failed: 0,
-      durationMs: 0,
-      results: [],
-    };
-    console.log("No cron jobs due at scheduled tick", summary);
-    return summary;
-  }
-
-  return dispatchJobs(jobs, at, env);
+  const summary = await dispatchJobs(jobs, at, env);
+  if (summary.failed > 0) throw new Error(`Cron dispatch acceptance failed for ${summary.failed} job(s)`);
+  return summary;
 }
 
 function isAuthorized(request: Request, env: Env) {
