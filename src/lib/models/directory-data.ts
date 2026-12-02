@@ -12,6 +12,11 @@ import type { LicenseType, ModelCategory } from "@/types/database";
 
 const PAGE_SIZE = 500;
 const MAX_CANDIDATES = 10_000;
+const CANDIDATE_QUERY_TIMEOUT_MS = 4_000;
+const CANDIDATE_BATCH_BUDGET_MS = 10_000;
+const AVAILABILITY_TIMEOUT_MS = 5_000;
+export const DIRECTORY_DISPLAY_PAGE_SIZE = 20;
+const DEPLOYMENT_COLUMNS = "id,model_id,platform_id,pricing_model,price_per_unit,unit_description,free_tier,one_click,status";
 const CACHEABLE_LICENSES: readonly LicenseType[] = ["open_source", "commercial", "research_only", "custom"];
 
 export const DirectoryPricingSchema = z.object({
@@ -67,13 +72,14 @@ export function directoryFilterKey(p: Record<string, string | undefined>): strin
 async function loadCandidatePage(filterKey: string, from: number) {
   const filters = JSON.parse(filterKey) as DirectoryFilters;
   const supabase = createPublicClient();
+  const signal = AbortSignal.timeout(CANDIDATE_QUERY_TIMEOUT_MS);
   // Optimize the common active/rank path without changing optional filter or
   // pricing semantics. The invoker RPC applies RLS before paging and hydration.
   const rankedPage = filters.sort === "rank" && filters.lifecycle === "active" &&
     !filters.category && !filters.openOnly && !filters.provider && !filters.apiOnly &&
     !filters.license && !filters.params && !filters.query;
   if (rankedPage) {
-    const response = await supabase.rpc("get_ranked_model_directory_page", { p_offset: from });
+    const response = await supabase.rpc("get_ranked_model_directory_page", { p_offset: from }).abortSignal(signal);
     const page = z.object({
       data: z.array(z.unknown()).max(PAGE_SIZE),
       count: z.number().int().nonnegative().nullable(),
@@ -112,7 +118,7 @@ async function loadCandidatePage(filterKey: string, from: number) {
     : filters.sort === "newest" ? "release_date"
     : filters.sort === "quality" ? "quality_score" : "overall_rank";
   const response = await query.order(order, { ascending: order === "overall_rank", nullsFirst: false })
-    .order("id", { ascending: true }).range(from, from + PAGE_SIZE - 1);
+    .order("id", { ascending: true }).abortSignal(signal).range(from, from + PAGE_SIZE - 1);
   if (response.error || !response.data) {
     throw new Error("Unable to load the complete models directory");
   }
@@ -134,11 +140,13 @@ export const getDirectoryCandidates = cache(async (filterKey: string) => {
     (filters.category && !Object.hasOwn(CATEGORY_MAP, filters.category)) ||
     (filters.license && !CACHEABLE_LICENSES.includes(filters.license as LicenseType));
   const readPage = unboundedFilter ? loadCandidatePage : readCandidatePage;
+  const budget = AbortSignal.timeout(CANDIDATE_BATCH_BUDGET_MS);
   const first = await readPage(filterKey, 0);
   const data = [...first.data];
   const rowsToLoad = Math.min(first.count ?? first.fetched, MAX_CANDIDATES);
   // Limit simultaneous reads on the small database instead of a nine-query burst.
   for (let from = PAGE_SIZE; from < rowsToLoad; from += PAGE_SIZE * 2) {
+    if (budget.aborted) throw new Error("Unable to load the complete models directory");
     const starts = [from, from + PAGE_SIZE].filter((start) => start < rowsToLoad);
     const pages = await Promise.all(starts.map((start) => readPage(filterKey, start)));
     for (const page of pages) data.push(...page.data);
@@ -148,12 +156,30 @@ export const getDirectoryCandidates = cache(async (filterKey: string) => {
 
 export const getDirectoryDeployments = cache(async () => {
   const supabase = createPublicClient();
-  // Public availability is small enough to read once. Thousands of UUIDs in an
-  // IN URL produced HTTP 414, and an unpaginated read would lose rows after 1000.
-  const { data } = await fetchAllPublicPages((from, to) => supabase
-    .from("model_deployments")
-    .select("id,model_id,platform_id,pricing_model,price_per_unit,unit_description,free_tier,one_click,status")
-    .eq("status", "available").order("id", { ascending: true }).range(from, to),
+  const signal = AbortSignal.timeout(AVAILABILITY_TIMEOUT_MS);
+  // The deployable filter needs complete availability before paginating.
+  const { data } = await fetchAllPublicPages((from, to) => {
+    signal.throwIfAborted();
+    return supabase.from("model_deployments").select(DEPLOYMENT_COLUMNS)
+      .eq("status", "available").order("id", { ascending: true })
+      .abortSignal(signal).range(from, to);
+  },
   "directory-available-deployments-v1");
   return data;
 });
+
+export async function getDirectoryPageDeployments(modelIds: string[], signal: AbortSignal) {
+  if (modelIds.length === 0) return [];
+  if (modelIds.length > DIRECTORY_DISPLAY_PAGE_SIZE) {
+    throw new Error("Deployment lookup exceeds the directory page size");
+  }
+  const supabase = createPublicClient();
+  // A single twenty-model filter uses the model_id index and cannot make a giant URL.
+  const { data } = await fetchAllPublicPages((from, to) => {
+    signal.throwIfAborted();
+    return supabase.from("model_deployments").select(DEPLOYMENT_COLUMNS)
+      .in("model_id", modelIds).eq("status", "available").order("id", { ascending: true })
+      .abortSignal(signal).range(from, to);
+  });
+  return data;
+}

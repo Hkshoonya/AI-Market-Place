@@ -156,5 +156,7 @@ test.describe("Model detail page", () => {
       backLink.click(),
     ]);
     await expect(page).toHaveURL(/\/models$/);
+    await expect(page.getByRole("heading", { name: "AI Models Directory" })).toBeVisible();
+    await expect(page.getByRole("row", { name: /DeepSeek-R1/i })).toBeVisible();
   });
 });

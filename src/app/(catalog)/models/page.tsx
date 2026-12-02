@@ -26,9 +26,11 @@ import {
 import { formatMarketValue } from "@/lib/models/market-value";
 import {
   directoryFilterKey,
+  DIRECTORY_DISPLAY_PAGE_SIZE as PAGE_SIZE,
   DirectoryPricingSchema,
   getDirectoryCandidates,
   getDirectoryDeployments,
+  getDirectoryPageDeployments,
 } from "@/lib/models/directory-data";
 import { ModelsFilterBar } from "@/components/models/models-filter-bar";
 import { ModelsGrid } from "@/components/models/models-grid";
@@ -60,7 +62,7 @@ export const metadata: Metadata = {
 };
 export const revalidate = 300;
 
-const PAGE_SIZE = 20;
+const ENRICHMENT_TIMEOUT_MS = 4_000;
 
 export default async function ModelsPage({
   searchParams,
@@ -143,20 +145,30 @@ export default async function ModelsPage({
   let deployableModelIds = new Set<string>();
   let managedDeploymentModelIds = new Set<string>();
   let modelSignals = new Map<string, ModelSignalSummary>();
+  let directoryDetailsUnavailable = false;
   let accessCatalog = buildAccessOffersCatalog({
     platforms: [],
     deployments: [],
     models: [],
   });
 
-  if (sortedUniqueModels.length > 0) {
-    const candidateModelIds = new Set(sortedUniqueModels.map((model) => model.id));
+  const enrichmentModels = deployableOnly ? sortedUniqueModels : sortedUniqueModels.slice(from, to + 1);
+  const loadPageDetails = async (ids: string[]) => ids.length > 0
+    ? supabase.from("models").select("*, model_pricing(*)").in("id", ids)
+        .abortSignal(AbortSignal.timeout(ENRICHMENT_TIMEOUT_MS))
+    : { data: [], error: null };
+  const unfilteredPageDetails = deployableOnly
+    ? null
+    : loadPageDetails(enrichmentModels.map((model) => model.id));
+  if (enrichmentModels.length > 0) {
+    const candidateModelIds = new Set(enrichmentModels.map((model) => model.id));
     const fourteenDaysAgo = new Date();
     fourteenDaysAgo.setDate(fourteenDaysAgo.getDate() - 14);
+    const signal = AbortSignal.timeout(ENRICHMENT_TIMEOUT_MS);
 
     const [
-      { data: recentNewsRaw },
-      { data: deploymentPlatformsRaw },
+      { data: recentNewsRaw, error: recentNewsError },
+      { data: deploymentPlatformsRaw, error: deploymentPlatformsError },
       availableDeployments,
     ] = await Promise.all([
       supabase
@@ -166,11 +178,18 @@ export default async function ModelsPage({
         )
         .gte("published_at", fourteenDaysAgo.toISOString())
         .order("published_at", { ascending: false })
+        .abortSignal(signal)
         .limit(400),
-      supabase.from("deployment_platforms").select("*").order("name"),
-      getDirectoryDeployments(),
+      supabase.from("deployment_platforms").select("*").order("name").abortSignal(signal),
+      deployableOnly
+        ? getDirectoryDeployments()
+        : getDirectoryPageDeployments([...candidateModelIds], signal).catch(() => null),
     ]);
-    const modelDeploymentsRaw = availableDeployments.filter((deployment) => candidateModelIds.has(deployment.model_id));
+    if (deployableOnly && recentNewsError) {
+      throw new Error("Unable to verify deployable models");
+    }
+    directoryDetailsUnavailable = Boolean(recentNewsError || deploymentPlatformsError || !availableDeployments);
+    const modelDeploymentsRaw = (availableDeployments ?? []).filter((deployment) => candidateModelIds.has(deployment.model_id));
 
     const deploymentPlatforms = (deploymentPlatformsRaw ?? []).map((platform) => {
       const platformRecord = platform as Record<string, unknown>;
@@ -195,7 +214,7 @@ export default async function ModelsPage({
     accessCatalog = buildAccessOffersCatalog({
       platforms: deploymentPlatforms,
       deployments: modelDeploymentsRaw ?? [],
-      models: sortedUniqueModels.map((model) => ({
+      models: enrichmentModels.map((model) => ({
         id: model.id,
         slug: model.slug,
         name: model.name,
@@ -224,7 +243,7 @@ export default async function ModelsPage({
           : null,
     }));
 
-    modelSignals = pickBestModelSignals(sortedUniqueModels, recentNewsItems);
+    modelSignals = pickBestModelSignals(enrichmentModels, recentNewsItems);
     deployableModelIds = new Set((modelDeploymentsRaw ?? []).map((deployment) => deployment.model_id));
     for (const [modelId, signal] of modelSignals.entries()) {
       if (signal.signalType === "api" || signal.signalType === "open_source") {
@@ -233,7 +252,7 @@ export default async function ModelsPage({
     }
 
     managedDeploymentModelIds = new Set(
-      sortedUniqueModels
+      enrichmentModels
         .filter((model) => {
           const provisioning = resolveWorkspaceProvisioningHint({
             modelSlug: model.slug,
@@ -262,14 +281,10 @@ export default async function ModelsPage({
 
   const totalCount = sortedUniqueModels.length;
   const pagedCandidateModels = sortedUniqueModels.slice(from, to + 1);
-  const pagedModelIds = pagedCandidateModels.map((model) => model.id);
-  const pageDetailsResponse =
-    pagedModelIds.length > 0
-      ? await supabase
-          .from("models")
-          .select("*, rankings(*), model_pricing(*)")
-          .in("id", pagedModelIds)
-      : { data: [], error: null };
+  const pageDetailsResponse = await (
+    unfilteredPageDetails ?? loadPageDetails(pagedCandidateModels.map((model) => model.id))
+  );
+  directoryDetailsUnavailable ||= Boolean(pageDetailsResponse.error);
   const parsedPageDetails = parseQueryResultPartial(
     pageDetailsResponse,
     ModelsPageSchema,
@@ -340,6 +355,11 @@ export default async function ModelsPage({
       </div>
 
       <ModelsFilterBar totalCount={totalCount} />
+      {directoryDetailsUnavailable && (
+        <p className="mt-3 text-sm text-muted-foreground" role="status">
+          Some pricing, deployment options, and recent updates are temporarily unavailable.
+        </p>
+      )}
 
       {models.length === 0 ? (
         <div className="mt-12 text-center">
