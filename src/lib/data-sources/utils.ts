@@ -102,6 +102,11 @@ export function createRateLimitedFetch(delayMs: number) {
 
 // --------------- Supabase Helpers ---------------
 
+function canRetryUpsertByRow(code: string | undefined): boolean {
+  // Invalid values, constraint violations, and duplicate conflict targets can be row-local.
+  return code === "21000" || /^(22|23)[0-9A-Z]{3}$/.test(code ?? "");
+}
+
 /**
  * Batch upsert records into a Supabase table.
  * Uses ON CONFLICT to handle duplicates.
@@ -135,11 +140,13 @@ export async function upsertBatch(
       .upsert(batch, { onConflict: conflictColumn, count: "exact" });
 
     if (error) {
-      if (batch.length === 1) {
+      const canRetryByRow = canRetryUpsertByRow(error.code);
+      if (!canRetryByRow || batch.length === 1) {
         errors.push({
           message: `Upsert batch ${batchIndex + 1} failed: ${error.message}`,
           context: `table=${table}, batchStart=${batchStart}, batchSize=${batch.length}`,
         });
+        if (!canRetryByRow) break;
         continue;
       }
 
@@ -161,6 +168,9 @@ export async function upsertBatch(
             context:
               `table=${table}, batchStart=${batchStart}, batchSize=${batch.length}, rowIndex=${rowIndex}, row=${rowIdentifier}`,
           });
+          if (!canRetryUpsertByRow(rowError.code)) {
+            return { created: totalCreated, errors };
+          }
         } else {
           totalCreated += rowCount ?? 1;
         }

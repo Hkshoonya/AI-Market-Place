@@ -255,7 +255,7 @@ describe("upsertBatch", () => {
   it("falls back to single-row upserts when a multi-row batch fails", async () => {
     const upsert = vi
       .fn()
-      .mockResolvedValueOnce({ error: { message: "invalid input syntax for type json" }, count: null })
+      .mockResolvedValueOnce({ error: { code: "22P02", message: "invalid input syntax for type json" }, count: null })
       .mockResolvedValueOnce({ error: null, count: 1 })
       .mockResolvedValueOnce({ error: null, count: 1 });
     const supabase = {
@@ -280,9 +280,9 @@ describe("upsertBatch", () => {
   it("reports only the rows that still fail after fallback", async () => {
     const upsert = vi
       .fn()
-      .mockResolvedValueOnce({ error: { message: "invalid input syntax for type json" }, count: null })
+      .mockResolvedValueOnce({ error: { code: "22P02", message: "invalid input syntax for type json" }, count: null })
       .mockResolvedValueOnce({ error: null, count: 1 })
-      .mockResolvedValueOnce({ error: { message: "still bad" }, count: null });
+      .mockResolvedValueOnce({ error: { code: "23514", message: "still bad" }, count: null });
     const supabase = {
       from: vi.fn().mockReturnValue({ upsert }),
     };
@@ -301,6 +301,54 @@ describe("upsertBatch", () => {
         context: expect.stringContaining("row=row-2"),
       }),
     ]);
+  });
+
+  it.each(["PGRST003", "57014", "08006", "42501", ""])(
+    "stops without row fallback or remaining batches on a non-row error (%s)",
+    async (code) => {
+      const upsert = vi.fn().mockResolvedValue({
+        error: { code, message: "request failed" },
+        count: null,
+      });
+      const supabase = { from: vi.fn().mockReturnValue({ upsert }) };
+
+      const result = await upsertBatch(
+        supabase as never,
+        "model_news",
+        [1, 2, 3].map((id) => ({ source_id: `row-${id}` })),
+        "source,source_id",
+        2
+      );
+
+      expect(upsert).toHaveBeenCalledTimes(1);
+      expect(result).toEqual({
+        created: 0,
+        errors: [expect.objectContaining({ message: "Upsert batch 1 failed: request failed" })],
+      });
+    }
+  );
+
+  it("stops row fallback on a connection failure and retains successful writes", async () => {
+    const upsert = vi.fn()
+      .mockResolvedValue({ error: null, count: 1 })
+      .mockResolvedValueOnce({ error: { code: "23514", message: "constraint violation" }, count: null })
+      .mockResolvedValueOnce({ error: null, count: 1 })
+      .mockResolvedValueOnce({ error: { code: "08006", message: "connection failure" }, count: null });
+    const supabase = { from: vi.fn().mockReturnValue({ upsert }) };
+
+    const result = await upsertBatch(
+      supabase as never,
+      "model_news",
+      [1, 2, 3, 4].map((id) => ({ source_id: `row-${id}` })),
+      "source,source_id",
+      3
+    );
+
+    expect(upsert).toHaveBeenCalledTimes(3);
+    expect(result).toEqual({
+      created: 1,
+      errors: [expect.objectContaining({ message: "Upsert row failed after batch fallback: connection failure" })],
+    });
   });
 
   it("sanitizes JSON-invalid string content before upserting", async () => {
