@@ -308,7 +308,7 @@ export const DATA_SOURCE_SEEDS: SeedEntry[] = [
     name: "GitHub Trending",
     adapter_type: "github-trending",
     description:
-      "Trending AI repositories on GitHub for model discovery",
+      "Trending GitHub metrics for models already linked to their exact repository",
     tier: 3,
     sync_interval_hours: 8,
     priority: 20,
