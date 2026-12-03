@@ -1,181 +1,97 @@
-import type {
-  DataSourceAdapter,
-  SyncContext,
-  SyncResult,
-  HealthCheckResult,
-} from "../types";
+import { z } from "zod";
+import type { DataSourceAdapter, HealthCheckResult, SyncError } from "../types";
 import { registerAdapter } from "../registry";
-import { fetchWithRetry, makeSlug, upsertBatch, sleep } from "../utils";
-import { sanitizeFilterValue, sanitizeSlug } from "@/lib/utils/sanitize";
-import { inferCategory } from "../shared/infer-category";
-
-/**
- * GitHub Trending ML Repos Adapter
- *
- * Uses the GitHub Search API to find recently created/popular ML repositories.
- * Enriches existing models with github_url, or creates new entries for notable repos.
- */
+import { fetchWithRetry } from "../utils";
 
 const GITHUB_SEARCH_API = "https://api.github.com/search/repositories";
-
-interface GitHubRepo {
-  full_name: string;
-  name: string;
-  owner: { login: string };
-  description: string | null;
-  html_url: string;
-  stargazers_count: number;
-  language: string | null;
-  topics: string[];
-  created_at: string;
-  updated_at: string;
-  license: { spdx_id: string } | null;
-}
+const REPO_BATCH_SIZE = 20;
+const SearchResponseSchema = z.object({ items: z.array(z.unknown()).max(100) });
+const RepositorySchema = z.object({
+  full_name: z.string().regex(/^[a-z0-9][a-z0-9-]{0,38}\/[a-z0-9_.-]{1,100}$/i),
+  stargazers_count: z.number().int().nonnegative(),
+});
 
 const adapter: DataSourceAdapter = {
   id: "github-trending",
   name: "GitHub Trending",
   outputTypes: ["models"],
-  defaultConfig: {
-    language: "python",
-    topic: "machine-learning",
-    minStars: 100,
-    maxResults: 50,
-  },
+  defaultConfig: { language: "python", topic: "machine-learning", minStars: 100, maxResults: 50 },
   requiredSecrets: [],
 
-  async sync(ctx: SyncContext): Promise<SyncResult> {
-    const topic = (ctx.config.topic as string) ?? "machine-learning";
-    const language = (ctx.config.language as string) ?? "python";
-    const minStars = (ctx.config.minStars as number) ?? 100;
-    const maxResults = (ctx.config.maxResults as number) ?? 50;
-    const errors: { message: string; context?: string }[] = [];
+  async sync(ctx) {
+    const topic = typeof ctx.config.topic === "string" ? ctx.config.topic : "machine-learning";
+    const language = typeof ctx.config.language === "string" ? ctx.config.language : "python";
+    const minStars = typeof ctx.config.minStars === "number" ? ctx.config.minStars : 100;
+    const maxResults = typeof ctx.config.maxResults === "number" && Number.isSafeInteger(ctx.config.maxResults)
+      ? Math.max(1, Math.min(100, ctx.config.maxResults)) : 50;
+    const since = new Date(Date.now() - 30 * 86_400_000).toISOString().slice(0, 10);
+    const url = new URL(GITHUB_SEARCH_API);
+    url.search = new URLSearchParams({
+      q: `topic:${topic} language:${language} stars:>=${minStars} pushed:>${since}`,
+      sort: "stars", order: "desc", per_page: String(maxResults),
+    }).toString();
 
-    // Search for recently popular ML repos (last 30 days)
-    const thirtyDaysAgo = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000)
-      .toISOString()
-      .split("T")[0];
-
-    const query = `topic:${topic}+language:${language}+stars:>=${minStars}+pushed:>${thirtyDaysAgo}`;
-    const url = `${GITHUB_SEARCH_API}?q=${query}&sort=stars&order=desc&per_page=${maxResults}`;
-
+    const errors: SyncError[] = [];
     let recordsProcessed = 0;
-
+    let recordsUpdated = 0;
     try {
-      const res = await fetchWithRetry(
-        url,
-        {
-          headers: {
-            Accept: "application/vnd.github+json",
-            "User-Agent": "AI-Market-Cap-Bot",
-          },
-        },
-        { signal: ctx.signal }
-      );
-
-      if (!res.ok) {
-        return {
-          success: false,
-          recordsProcessed: 0,
-          recordsCreated: 0,
-          recordsUpdated: 0,
-          errors: [{ message: `GitHub API returned ${res.status}: ${await res.text()}` }],
-        };
+      const response = await fetchWithRetry(url.toString(), {
+        headers: { Accept: "application/vnd.github+json", "User-Agent": "AI-Market-Cap-Bot" },
+      }, { signal: ctx.signal });
+      if (!response.ok) throw new Error(`GitHub search returned HTTP ${response.status}`);
+      const { items } = SearchResponseSchema.parse(await response.json());
+      const repositories = new Map<string, number>();
+      for (const item of items) {
+        const parsed = RepositorySchema.safeParse(item);
+        if (parsed.success) repositories.set(parsed.data.full_name, parsed.data.stargazers_count);
       }
+      if (items.length > 0 && repositories.size === 0) throw new Error("GitHub search returned no valid repositories");
+      recordsProcessed = repositories.size;
+      const entries = [...repositories];
 
-      const data = await res.json();
-      const repos = (data.items ?? []) as GitHubRepo[];
-      recordsProcessed = repos.length;
-
-      const sb = ctx.supabase;
-
-      // First try to enrich existing models with github_url
-      for (const repo of repos) {
-        const repoSlug = makeSlug(repo.full_name);
-
-        // Check if we already have this model
-        const { data: existing } = await sb
-          .from("models")
-          .select("id, github_url")
-          .or(`slug.eq.${sanitizeSlug(repoSlug)},name.ilike.%${sanitizeFilterValue(repo.name)}%`)
-          .limit(1);
-
-        if (existing?.[0] && !existing[0].github_url) {
-          // Enrich existing model with github URL
-          await sb
-            .from("models")
-            .update({
-              github_url: repo.html_url,
-              data_refreshed_at: new Date().toISOString(),
-            })
-            .eq("id", existing[0].id);
+      // Repository popularity is evidence about a linked repo, not model identity,
+      // licensing or downloadable weights. Do not create or reclassify models here.
+      for (let i = 0; i < entries.length; i += REPO_BATCH_SIZE) {
+        ctx.signal?.throwIfAborted();
+        const starsByUrl = new Map<string, number>();
+        for (const [repo, stars] of entries.slice(i, i + REPO_BATCH_SIZE)) {
+          for (const suffix of ["", "/", ".git"]) starsByUrl.set(`https://github.com/${repo}${suffix}`, stars);
         }
-
-        // Rate limit: GitHub has 10 req/min unauthenticated
-        await sleep(100);
+        const lookup = ctx.supabase.from("models").select("id,github_url,github_stars")
+          .eq("status", "active").in("github_url", [...starsByUrl.keys()]);
+        if (ctx.signal) lookup.abortSignal(ctx.signal);
+        const { data, error } = await lookup;
+        if (error) throw new Error("Unable to look up linked GitHub models");
+        for (const model of data ?? []) {
+          const githubUrl = model.github_url;
+          if (!githubUrl) continue;
+          const stars = starsByUrl.get(githubUrl);
+          if (stars === undefined || stars === model.github_stars) continue;
+          ctx.signal?.throwIfAborted();
+          const update = ctx.supabase.from("models").update({ github_stars: stars })
+            .eq("id", model.id).eq("github_url", githubUrl);
+          if (ctx.signal) update.abortSignal(ctx.signal);
+          const { error: updateError } = await update;
+          if (updateError) errors.push({ message: "Unable to update linked GitHub metrics" });
+          else recordsUpdated++;
+        }
       }
-
-      // Create new model entries for high-star repos not yet tracked
-      const newModels = repos
-        .filter((r) => r.stargazers_count >= 500) // Only notable repos
-        .map((repo) => ({
-          slug: makeSlug(repo.full_name),
-          name: repo.name,
-          provider: repo.owner.login,
-          category: inferCategory({ mode: "topics", topics: repo.topics, description: repo.description ?? "" }),
-          status: "active",
-          description: (repo.description ?? "").slice(0, 500),
-          github_url: repo.html_url,
-          hf_downloads: repo.stargazers_count, // Use stars as popularity proxy
-          license: repo.license?.spdx_id === "MIT" || repo.license?.spdx_id === "Apache-2.0"
-            ? "open_source"
-            : "custom",
-          license_name: repo.license?.spdx_id ?? "unknown",
-          is_open_weights: true,
-          is_api_available: false,
-          release_date: repo.created_at.split("T")[0],
-          data_refreshed_at: new Date().toISOString(),
-          supported_languages: [],
-          modalities: [],
-          capabilities: {},
-        }));
-
-      if (newModels.length > 0) {
-        const { errors: ue } = await upsertBatch(
-          ctx.supabase,
-          "models",
-          newModels,
-          "slug"
-        );
-        errors.push(...ue);
-      }
-    } catch (err) {
-      errors.push({ message: err instanceof Error ? err.message : String(err) });
+    } catch (error) {
+      errors.push({ message: error instanceof Error ? error.message : String(error) });
     }
-
-    return {
-      success: errors.length === 0,
-      recordsProcessed,
-      recordsCreated: recordsProcessed,
-      recordsUpdated: 0,
-      errors,
-    };
+    return { success: errors.length === 0, recordsProcessed, recordsCreated: 0, recordsUpdated, errors };
   },
 
   async healthCheck(): Promise<HealthCheckResult> {
     const start = Date.now();
     try {
-      const res = await fetch(
-        `${GITHUB_SEARCH_API}?q=topic:machine-learning&per_page=1`,
-        { headers: { "User-Agent": "AI-Market-Cap-Bot" } }
-      );
-      return { healthy: res.ok, latencyMs: Date.now() - start };
-    } catch (err) {
-      return {
-        healthy: false,
-        latencyMs: Date.now() - start,
-        message: err instanceof Error ? err.message : "Failed",
-      };
+      const response = await fetch(`${GITHUB_SEARCH_API}?q=topic:machine-learning&per_page=1`, {
+        headers: { "User-Agent": "AI-Market-Cap-Bot" },
+        signal: AbortSignal.timeout(5000),
+      });
+      return { healthy: response.ok, latencyMs: Date.now() - start };
+    } catch {
+      return { healthy: false, latencyMs: Date.now() - start, message: "GitHub search unavailable" };
     }
   },
 };

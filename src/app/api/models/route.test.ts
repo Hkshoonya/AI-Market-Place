@@ -18,9 +18,7 @@ vi.mock("@/lib/middleware/api-paywall", () => ({
 }));
 
 vi.mock("@/lib/api-error", () => ({
-  handleApiError: vi.fn((error: unknown) => {
-    throw error;
-  }),
+  handleApiError: vi.fn(() => Response.json({ error: "Internal server error" }, { status: 500 })),
 }));
 
 import { createClient } from "@supabase/supabase-js";
@@ -29,7 +27,7 @@ import { checkPaywall } from "@/lib/middleware/api-paywall";
 
 type MockModel = Record<string, unknown>;
 
-function createQuery(data: MockModel[]) {
+function createQuery(data: MockModel[], error: { message: string; code?: string } | null = null, status = 200) {
   const query = {
     eq: vi.fn().mockReturnThis(),
     textSearch: vi.fn().mockReturnThis(),
@@ -37,8 +35,8 @@ function createQuery(data: MockModel[]) {
     order: vi.fn().mockReturnThis(),
     range: vi.fn().mockReturnThis(),
     in: vi.fn(async () => ({ data, error: null })),
-    then: (resolve: (value: { data: MockModel[]; error: null }) => unknown) =>
-      Promise.resolve(resolve({ data, error: null })),
+    then: (resolve: (value: { data: MockModel[]; error: typeof error; status: number }) => unknown) =>
+      Promise.resolve(resolve({ data, error, status })),
   };
 
   return query;
@@ -54,6 +52,46 @@ describe("GET /api/models", () => {
 
   it("requires a validated data key for catalog pagination", async () => {
     expect((await GET(new NextRequest("https://aimarketcap.tech/api/models?view=catalog"))).status).toBe(401);
+  });
+
+  it.each([[544, undefined, 503], [400, "57014", 503], [400, "42501", 500]])(
+    "maps upstream %s/%s to a sanitized HTTP %s response",
+    async (status, code, expected) => {
+      const query = createQuery([], { code, message: "private diagnostic" }, status);
+      vi.mocked(createClient).mockReturnValue({ from: () => ({ select: () => query }) } as never);
+      const response = await GET(new NextRequest("https://aimarketcap.tech/api/models?limit=1"));
+      expect(response.status).toBe(expected);
+      expect(await response.text()).not.toContain("private diagnostic");
+      if (expected === 503) expect(response.headers.get("retry-after")).toBe("30");
+    }
+  );
+
+  it("cancels ongoing database fetches when the request disconnects", async () => {
+    const controller = new AbortController();
+    let transportSignal: AbortSignal | null | undefined;
+    const transport = vi.spyOn(globalThis, "fetch").mockImplementation(async (_input, init) => {
+      transportSignal = init?.signal;
+      controller.abort();
+      transportSignal?.throwIfAborted();
+      throw new Error("Expected transport cancellation");
+    });
+    try {
+      vi.mocked(createClient).mockImplementation((url, _key, options) => ({
+        from: () => ({ select: () => ({
+          ...createQuery([]),
+          then: (_resolve: unknown, reject: (error: unknown) => void) =>
+            options?.global?.fetch?.(url).catch(reject),
+        }) }),
+      }) as never);
+      const response = await GET(new NextRequest("https://aimarketcap.tech/api/models", {
+        signal: controller.signal,
+      }));
+      expect(transport).toHaveBeenCalledOnce();
+      expect(transportSignal?.aborted).toBe(true);
+      expect(response.status).toBe(503);
+    } finally {
+      transport.mockRestore();
+    }
   });
 
   it("serves catalog pages beyond 2,000 records using database pagination and plan limits", async () => {
@@ -255,11 +293,12 @@ describe("GET /api/models", () => {
         model_pricing: [],
       },
     ]);
+    const selectModels = vi.fn(() => query);
 
     vi.mocked(createClient).mockReturnValue({
       from: vi.fn((table: string) => {
         if (table === "models") {
-          return { select: vi.fn(() => query) };
+          return { select: selectModels };
         }
         if (table === "benchmark_scores" || table === "elo_ratings") {
           return {
@@ -291,6 +330,8 @@ describe("GET /api/models", () => {
     expect(response.status).toBe(200);
     expect(body.data).toHaveLength(1);
     expect(body.data[0].slug).toBe("community-model-latest");
+    expect(selectModels).toHaveBeenNthCalledWith(1, expect.stringMatching(/^id,slug,name,/));
+    expect(selectModels).toHaveBeenNthCalledWith(2, "*, rankings(*), model_pricing(*)");
     expect(query.or).toHaveBeenCalledWith(
       expect.stringContaining("slug.ilike.%community-model%")
     );

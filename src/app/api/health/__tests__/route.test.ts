@@ -83,11 +83,17 @@ vi.mock("@/lib/supabase/admin", () => ({
   createAdminClient: vi.fn(),
 }));
 
+vi.mock("@/lib/supabase/public-server", () => ({
+  createPublicClient: vi.fn(),
+}));
+
 import { createAdminClient } from "@/lib/supabase/admin";
+import { createPublicClient } from "@/lib/supabase/public-server";
 import { checkCrawlerSurfaceHealth } from "@/lib/crawl-health";
 import { GET } from "../route";
 
 const mockCreateAdminClient = vi.mocked(createAdminClient);
+const mockCreatePublicClient = vi.mocked(createPublicClient);
 const mockCheckCrawlerSurfaceHealth = vi.mocked(checkCrawlerSurfaceHealth);
 
 // ---------------------------------------------------------------------------
@@ -178,7 +184,19 @@ function makePipelineHealth(rows: Array<{
   }));
 }
 
-// Mock supabase with DB ping (for SELECT 1) + data_sources + pipeline_health tables
+function mockCatalogRead(result: TableMock = { data: [{ id: "one-model" }], error: null }) {
+  const query = {
+    select: vi.fn().mockReturnThis(),
+    eq: vi.fn().mockReturnThis(),
+    limit: vi.fn().mockReturnThis(),
+    abortSignal: vi.fn().mockResolvedValue(result),
+  };
+  const from = vi.fn().mockReturnValue(query);
+  mockCreatePublicClient.mockReturnValue({ from } as unknown as ReturnType<typeof createPublicClient>);
+  return { from, query };
+}
+
+// Mock data_sources and pipeline_health tables and the private cron summary.
 function createFullMockSupabase(
   tables: Record<string, TableMock>,
   dbPingResult?: { data: unknown; error: null | { message: string } },
@@ -192,6 +210,7 @@ function createFullMockSupabase(
       const chain = {
         select: () => chain,
         limit: (_value?: number) => chain,
+        abortSignal: () => chain,
         order: (_column?: string, _options?: unknown) => chain,
         gte: (column: string, value: unknown) => {
           if (Array.isArray(currentData)) {
@@ -269,6 +288,7 @@ function createFullMockSupabase(
 describe("GET /api/health", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mockCatalogRead();
     vi.setSystemTime(NOW);
     clearStripeEnv();
     mockCheckCrawlerSurfaceHealth.mockResolvedValue({
@@ -855,10 +875,42 @@ describe("GET /api/health", () => {
   // 3. DB failure -> 503 with unhealthy status
   // -------------------------------------------------------------------------
   describe("database failure handling", () => {
-    it("returns 503 with unhealthy status when DB is unreachable (createAdminClient throws)", async () => {
-      mockCreateAdminClient.mockImplementation(() => {
-        throw new Error("DB connection refused");
+    it("requires the scheduler secret for the lightweight dispatch preflight", async () => {
+      vi.stubEnv("CRON_SECRET", "test-secret");
+      const response = await GET(new Request("http://localhost/api/health?scope=dispatch") as never);
+      expect(response.status).toBe(401);
+      expect(mockCreatePublicClient).not.toHaveBeenCalled();
+      expect(mockCreateAdminClient).not.toHaveBeenCalled();
+    });
+
+    it("checks catalog readiness for dispatch without running diagnostic queries", async () => {
+      vi.stubEnv("CRON_SECRET", "test-secret");
+      vi.stubEnv("CRON_RUNNER_MODE", "external");
+      const request = new Request("http://localhost/api/health?scope=dispatch", {
+        headers: { authorization: "Bearer test-secret" },
       });
+      const response = await GET(request as never);
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({ status: "healthy", cron: { mode: "external" } });
+      expect(response.headers.get("cache-control")).toBe("no-store");
+      expect(mockCreatePublicClient).toHaveBeenCalledOnce();
+      expect(mockCreateAdminClient).not.toHaveBeenCalled();
+      expect(mockCheckCrawlerSurfaceHealth).not.toHaveBeenCalled();
+    });
+
+    it("refuses dispatch readiness when the catalog read fails", async () => {
+      vi.stubEnv("CRON_SECRET", "test-secret");
+      vi.stubEnv("CRON_RUNNER_MODE", "external");
+      mockCatalogRead({ data: null, error: { message: "private diagnostic" } });
+      const response = await GET(new Request("http://localhost/api/health?scope=dispatch", {
+        headers: { authorization: "Bearer test-secret" },
+      }) as never);
+      expect(response.status).toBe(503);
+      expect(mockCreateAdminClient).not.toHaveBeenCalled();
+    });
+
+    it("checks one active public model and suppresses upstream errors in the 503 response", async () => {
+      const { from, query } = mockCatalogRead({ data: null, error: { message: "private diagnostic" } });
 
       const response = await GET(makeRequest() as never);
       const body = await response.json();
@@ -867,7 +919,31 @@ describe("GET /api/health", () => {
       expect(body).toHaveProperty("status", "unhealthy");
       expect(body).toHaveProperty("version");
       expect(body).toHaveProperty("timestamp");
-      expect(body).toHaveProperty("error");
+      expect(body.error).toBe("Model catalog is temporarily unavailable");
+      expect(response.headers.get("cache-control")).toBe("no-store");
+      expect(from).toHaveBeenCalledExactlyOnceWith("models");
+      expect(query.select).toHaveBeenCalledExactlyOnceWith("id");
+      expect(query.eq).toHaveBeenCalledExactlyOnceWith("status", "active");
+      expect(query.limit).toHaveBeenCalledExactlyOnceWith(1);
+      expect(query.abortSignal).toHaveBeenCalledExactlyOnceWith(expect.any(AbortSignal));
+      expect(mockCreateAdminClient).not.toHaveBeenCalled();
+    });
+
+    it("does not report readiness for an empty catalog despite a successful connection", async () => {
+      mockCatalogRead({ data: [], error: null });
+      expect((await GET(makeRequest() as never)).status).toBe(503);
+    });
+
+    it("reports noncritical pipeline failures as degraded rather than healthy", async () => {
+      mockCreateAdminClient.mockReturnValue(
+        createFullMockSupabase({
+          data_sources: { data: [], error: null },
+          pipeline_health: { data: null, error: { message: "private diagnostic" } },
+        }) as unknown as ReturnType<typeof createAdminClient>
+      );
+      const response = await GET(makeRequest() as never);
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({ status: "degraded" });
     });
 
     it("reports internal cron mode and recent failures from cron_runs", async () => {
@@ -1100,9 +1176,7 @@ describe("GET /api/health", () => {
       const originalSecret = process.env.CRON_SECRET;
       process.env.CRON_SECRET = "test-secret";
 
-      mockCreateAdminClient.mockImplementation(() => {
-        throw new Error("DB connection refused");
-      });
+      mockCatalogRead({ data: null, error: { message: "DB connection refused" } });
 
       const response = await GET(makeRequest("Bearer test-secret") as never);
       const body = await response.json();

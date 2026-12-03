@@ -29,7 +29,6 @@ import {
 interface GaiaRow {
   model?: unknown;
   model_family?: unknown;
-  url?: unknown;
   organisation?: unknown;
   score?: unknown;
   score_level1?: unknown;
@@ -47,9 +46,8 @@ interface GaiaCandidateScore {
   family: string;
   score: number;
   normalizedScore: number;
-  date: string | null;
+  date: string;
   submissionName: string;
-  url: string | null;
   organisation: string | null;
   levelBreakdown: {
     level1: number | null;
@@ -64,6 +62,8 @@ const DATASET_ROWS_URL = "https://datasets-server.huggingface.co/rows";
 const GAIA_DATASET_URL = "https://huggingface.co/datasets/gaia-benchmark/results_public";
 const GAIA_SPLITS = ["validation", "test"] as const;
 const PAGE_LENGTH = 100;
+const MAX_SPLIT_ROWS = 10_000;
+const WRITE_BATCH_SIZE = 50;
 const GENERIC_FAMILY_LABELS = new Set([
   "gpt",
   "claude",
@@ -81,7 +81,7 @@ const GENERIC_FAMILY_LABELS = new Set([
 
 function toNumber(value: unknown): number | null {
   if (typeof value === "number" && Number.isFinite(value)) return value;
-  if (typeof value === "string") {
+  if (typeof value === "string" && value.trim()) {
     const parsed = Number(value);
     return Number.isFinite(parsed) ? parsed : null;
   }
@@ -93,9 +93,13 @@ function toNullableString(value: unknown): string | null {
 }
 
 function normalizeDate(value: unknown): string | null {
-  if (typeof value !== "string" || !value.trim()) return null;
-  const date = new Date(value);
-  return Number.isNaN(date.getTime()) ? null : date.toISOString().split("T")[0];
+  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value.trim())) return null;
+  const text = value.trim();
+  const date = new Date(`${text}T00:00:00.000Z`);
+  if (!Number.isFinite(date.getTime()) || date.getTime() > Date.now() || date.toISOString().slice(0, 10) !== text) {
+    return null;
+  }
+  return text;
 }
 
 function isCompositeFamily(family: string): boolean {
@@ -143,16 +147,16 @@ function toCandidateScore(row: GaiaRow): GaiaCandidateScore | null {
   const submissionName = toNullableString(row.model);
   const score = toNumber(row.score);
 
-  if (!family || !submissionName || score == null) return null;
+  const date = normalizeDate(row.date);
+  if (!family || !submissionName || score == null || score < 0 || score > 100 || !date) return null;
   if (isCompositeFamily(family)) return null;
 
   return {
     family,
     score,
     normalizedScore: score <= 1 ? score * 100 : score,
-    date: normalizeDate(row.date),
+    date,
     submissionName,
-    url: toNullableString(row.url),
     organisation: toNullableString(row.organisation),
     levelBreakdown: {
       level1: toNumber(row.score_level1),
@@ -170,10 +174,7 @@ function shouldReplaceCandidate(
   if (next.normalizedScore !== current.normalizedScore) {
     return next.normalizedScore > current.normalizedScore;
   }
-  if (next.date && current.date) {
-    return next.date > current.date;
-  }
-  return Boolean(next.date && !current.date);
+  return next.date > current.date;
 }
 
 function extractCandidateScores(rows: GaiaRow[]): GaiaCandidateScore[] {
@@ -204,6 +205,7 @@ async function fetchSplitRows(
   let totalRows = Infinity;
 
   while (offset < totalRows) {
+    signal?.throwIfAborted();
     const url = new URL(DATASET_ROWS_URL);
     url.searchParams.set("dataset", GAIA_DATASET);
     url.searchParams.set("config", GAIA_CONFIG);
@@ -224,13 +226,20 @@ async function fetchSplitRows(
     );
 
     if (!res.ok) {
-      const body = await res.text().catch(() => "");
-      throw new Error(`GAIA ${split} returned HTTP ${res.status}: ${body.slice(0, 200)}`);
+      await res.body?.cancel();
+      throw new Error(`GAIA ${split} returned HTTP ${res.status}`);
     }
 
     const json = (await res.json()) as GaiaRowsResponse;
-    totalRows = json.num_rows_total ?? 0;
-    const pageRows = (json.rows ?? []).map((item) => item.row ?? {}).filter(Boolean);
+    if (typeof json.num_rows_total !== "number" || !Number.isSafeInteger(json.num_rows_total) ||
+      json.num_rows_total < 0 || json.num_rows_total > MAX_SPLIT_ROWS || !Array.isArray(json.rows)) {
+      throw new Error(`GAIA ${split} returned invalid pagination`);
+    }
+    totalRows = json.num_rows_total;
+    const pageRows = json.rows.map((item) => item.row ?? {});
+    if (pageRows.length !== Math.min(PAGE_LENGTH, Math.max(0, totalRows - offset))) {
+      throw new Error(`GAIA ${split} returned an incomplete page`);
+    }
     rows.push(...pageRows);
 
     if (pageRows.length === 0) break;
@@ -327,6 +336,12 @@ const adapter: DataSourceAdapter = {
     let recordsCreated = 0;
     let skippedUnmatched = 0;
     const unmatchedFamilies: string[] = [];
+    const scores = new Map<string, ReturnType<typeof buildStaticBenchmarkScoreRecord>>();
+    const evidence = new Map<string, {
+      source: string; source_id: string; title: string; related_model_ids: string[];
+      summary: string; url: string; published_at: string; category: "benchmark";
+      related_provider: null; tags: string[]; metadata: Record<string, unknown>;
+    }>();
 
     for (const candidate of candidates) {
       recordsProcessed++;
@@ -336,64 +351,67 @@ const adapter: DataSourceAdapter = {
         continue;
       }
 
-      const relatedIds = resolveMatchedAliasFamilyModelIds(modelAliasIndex, models, [
-        candidate.family,
-        candidate.submissionName,
-      ]);
+      const relatedIds = resolveMatchedAliasFamilyModelIds(modelAliasIndex, models, [candidate.family]);
       if (relatedIds.length === 0) {
         skippedUnmatched++;
         unmatchedFamilies.push(candidate.family);
         continue;
       }
 
-      for (const relatedId of relatedIds) {
-        const { error } = await supabase
-          .from("benchmark_scores")
-          .upsert(
-            buildStaticBenchmarkScoreRecord({
-              modelId: relatedId,
-              benchmarkId: benchmark.id,
-              score: candidate.normalizedScore,
-              source: "gaia-benchmark",
-            }),
-            { onConflict: STATIC_BENCHMARK_ON_CONFLICT }
-          );
-
-        if (error) {
-          errors.push({ message: `Error upserting ${candidate.family}/${relatedId}: ${error.message}` });
-          continue;
-        }
-
-        recordsCreated++;
+      // Candidates are strongest-first; never overwrite a winning model match
+      // with a lower-scoring alias or send duplicate keys in a single upsert.
+      const newIds = [...new Set(relatedIds)].filter((id) => !scores.has(id));
+      if (!newIds.length) continue;
+      for (const relatedId of newIds) {
+        scores.set(relatedId, buildStaticBenchmarkScoreRecord({
+          modelId: relatedId, benchmarkId: benchmark.id, score: candidate.normalizedScore,
+          source: "gaia-benchmark", evaluationDate: candidate.date,
+        }));
       }
 
-      try {
-        await supabase.from("model_news").upsert(
-          {
-            source: "gaia-benchmark",
-            source_id: `gaia-${relatedIds[0]}`,
-            title: `${candidate.family} - GAIA`,
-            related_model_ids: relatedIds,
-            summary: `GAIA score ${candidate.normalizedScore.toFixed(1)} from ${candidate.submissionName}`,
-            url: candidate.url ?? GAIA_DATASET_URL,
-            published_at: candidate.date
-              ? new Date(`${candidate.date}T00:00:00.000Z`).toISOString()
-              : new Date().toISOString(),
-            category: "benchmark",
-            related_provider: null,
-            tags: ["benchmark", "agent", "gaia"],
-            metadata: {
-              benchmark_slug: "gaia",
-              model_family: candidate.family,
-              submission_name: candidate.submissionName,
-              organisation: candidate.organisation,
-              level_breakdown: candidate.levelBreakdown,
-            },
-          },
-          { onConflict: "source,source_id" }
+      const sourceId = `gaia-${newIds[0]}`;
+      evidence.set(sourceId, {
+        source: "gaia-benchmark",
+        source_id: sourceId,
+        title: `${candidate.family} - GAIA`,
+        related_model_ids: newIds,
+        summary: `GAIA score ${candidate.normalizedScore.toFixed(1)} from ${candidate.submissionName}`,
+        url: GAIA_DATASET_URL,
+        published_at: `${candidate.date}T00:00:00.000Z`,
+        category: "benchmark",
+        related_provider: null,
+        tags: ["benchmark", "agent", "gaia"],
+        metadata: {
+          benchmark_slug: "gaia",
+          model_family: candidate.family,
+          submission_name: candidate.submissionName,
+          organisation: candidate.organisation,
+          level_breakdown: candidate.levelBreakdown,
+        },
+      });
+    }
+
+    if (!scores.size) errors.push({ message: "GAIA returned no safely matched model scores" });
+    const scoreRows = [...scores.values()];
+    for (let offset = 0; offset < scoreRows.length; offset += WRITE_BATCH_SIZE) {
+      ctx.signal?.throwIfAborted();
+      const batch = scoreRows.slice(offset, offset + WRITE_BATCH_SIZE);
+      const write = supabase.from("benchmark_scores").upsert(batch, { onConflict: STATIC_BENCHMARK_ON_CONFLICT });
+      if (ctx.signal) write.abortSignal(ctx.signal);
+      const { error } = await write;
+      if (error) { errors.push({ message: "GAIA score batch failed" }); break; }
+      recordsCreated += batch.length;
+    }
+    if (!errors.length) {
+      const evidenceRows = [...evidence.values()];
+      for (let offset = 0; offset < evidenceRows.length; offset += WRITE_BATCH_SIZE) {
+        ctx.signal?.throwIfAborted();
+        const write = supabase.from("model_news").upsert(
+          evidenceRows.slice(offset, offset + WRITE_BATCH_SIZE), { onConflict: "source,source_id" }
         );
-      } catch {
-        // Traceability write is best-effort only.
+        if (ctx.signal) write.abortSignal(ctx.signal);
+        const { error } = await write;
+        if (error) { errors.push({ message: "GAIA evidence batch failed" }); break; }
       }
     }
 

@@ -8,6 +8,21 @@ import { preferDefaultPublicSurfaceReady } from "@/lib/models/public-surface-rea
 import { buildBenchmarkTrackingSummaryMap } from "@/lib/models/benchmark-tracking-bulk";
 
 export const dynamic = "force-dynamic";
+const MODEL_READ_TIMEOUT_MS = 8_000;
+const PUBLIC_CANDIDATE_COLUMNS = "id,slug,name,provider,category,status,description,short_description,architecture,context_window,release_date,hf_model_id,hf_downloads,hf_likes,hf_trending_score,website_url,license,license_name,is_open_weights,is_api_available,overall_rank,quality_score,capability_score,popularity_score,adoption_score,economic_footprint_score";
+
+function catalogUnavailable() {
+  return NextResponse.json({ error: "Model catalog is temporarily unavailable" }, {
+    status: 503,
+    headers: { "Cache-Control": "private, no-store", "Retry-After": "30" },
+  });
+}
+
+function modelQueryError(error: { code?: string }, status: number, signal: AbortSignal) {
+  if (signal.aborted || [502, 503, 504, 521, 522, 524, 544].includes(status) ||
+    error.code === "57014" || error.code === "PGRST003") return catalogUnavailable();
+  return handleApiError(error, "api/models");
+}
 
 function buildModelSearchFilter(rawSearch: string) {
   const normalized = rawSearch
@@ -32,14 +47,25 @@ function buildModelSearchFilter(rawSearch: string) {
 }
 
 export async function GET(request: NextRequest) {
+  let signal: AbortSignal | undefined;
   try {
     // Paywall check
     const pw = await checkPaywall(request);
     if (!pw.allowed) return paywallErrorResponse(pw);
 
+    const readSignal = AbortSignal.any([request.signal, AbortSignal.timeout(MODEL_READ_TIMEOUT_MS)]);
+    signal = readSignal;
     const supabase = createClient<Database>(
       process.env.NEXT_PUBLIC_SUPABASE_URL!,
-      process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!
+      process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!,
+      {
+        global: {
+          fetch: (input, init) => fetch(input, {
+            ...init,
+            signal: init?.signal ? AbortSignal.any([readSignal, init.signal]) : readSignal,
+          }),
+        },
+      }
     );
     const { searchParams } = new URL(request.url);
     const catalogView = searchParams.get("view") === "catalog";
@@ -61,9 +87,9 @@ export async function GET(request: NextRequest) {
     const search = searchParams.get("q");
     const openOnly = searchParams.get("open") === "true";
 
-    let query = supabase
-      .from("models")
-      .select("*", catalogView ? { count: "exact" } : undefined)
+    let query = (catalogView
+      ? supabase.from("models").select("*", { count: "exact" })
+      : supabase.from("models").select(PUBLIC_CANDIDATE_COLUMNS))
       .eq("status", "active");
 
     if (category) query = query.eq("category", category as import("@/types/database").ModelCategory);
@@ -93,8 +119,8 @@ export async function GET(request: NextRequest) {
 
     if (catalogView) {
       const offset = (page - 1) * limit;
-      const { data, count, error } = await query.order("id", { ascending: true }).range(offset, offset + limit - 1);
-      if (error) throw error;
+      const { data, count, error, status } = await query.order("id", { ascending: true }).range(offset, offset + limit - 1);
+      if (error) return modelQueryError(error, status, readSignal);
       return NextResponse.json({
         data: (data ?? []).map((model) => ({ ...model, fts: undefined })),
         total: count ?? 0, page, limit, totalPages: Math.ceil((count ?? 0) / limit),
@@ -106,10 +132,10 @@ export async function GET(request: NextRequest) {
 
     query = query.range(0, 1999);
 
-    const { data, error } = await query;
+    const { data, error, status } = await query;
 
     if (error) {
-      return NextResponse.json({ error: error.message }, { status: 500 });
+      return modelQueryError(error, status, readSignal);
     }
 
     const filteredData = preferDefaultPublicSurfaceReady(
@@ -120,24 +146,25 @@ export async function GET(request: NextRequest) {
     const total = uniqueModels.length;
     const pagedCandidateModels = uniqueModels.slice((page - 1) * limit, page * limit);
     const pagedModelIds = pagedCandidateModels.map((model) => String(model.id));
-    const { data: pagedModelDetails, error: pagedModelDetailsError } =
+    const { data: pagedModelDetails, error: pagedModelDetailsError, status: pagedModelDetailsStatus } =
       pagedModelIds.length > 0
         ? await supabase
             .from("models")
             .select("*, rankings(*), model_pricing(*)")
             .in("id", pagedModelIds)
-        : { data: [], error: null };
+        : { data: [], error: null, status: 200 };
 
     if (pagedModelDetailsError) {
-      return NextResponse.json({ error: pagedModelDetailsError.message }, { status: 500 });
+      return modelQueryError(pagedModelDetailsError, pagedModelDetailsStatus, readSignal);
     }
 
     const pagedModelDetailsById = new Map(
       (pagedModelDetails ?? []).map((model) => [String(model.id), model])
     );
-    const pagedModels = pagedCandidateModels.map(
-      (model) => pagedModelDetailsById.get(String(model.id)) ?? model
-    );
+    const pagedModels = pagedCandidateModels.flatMap((candidate) => {
+      const details = pagedModelDetailsById.get(String(candidate.id));
+      return details ? [details] : [];
+    });
     const benchmarkTracking = await buildBenchmarkTrackingSummaryMap(
       supabase as never,
       pagedModels.map((model) => ({
@@ -154,7 +181,8 @@ export async function GET(request: NextRequest) {
     return NextResponse.json({
       data: pagedModels.map((model) => ({
         ...model,
-        benchmark_tracking: benchmarkTracking.get(String(model.id)) ?? null,
+        fts: undefined,
+        benchmark_tracking: readSignal.aborted ? null : benchmarkTracking.get(String(model.id)) ?? null,
       })),
       total,
       page,
@@ -162,6 +190,7 @@ export async function GET(request: NextRequest) {
       totalPages: Math.ceil(total / limit),
     });
   } catch (err) {
+    if (signal?.aborted) return catalogUnavailable();
     return handleApiError(err, "api/models");
   }
 }
